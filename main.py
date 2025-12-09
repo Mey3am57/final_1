@@ -7,6 +7,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from pydantic import BaseModel
 import pandas as pd
+import os
 
 # ===========================
 # 🗄️ تنظیمات دیتابیس
@@ -23,7 +24,7 @@ class AdminUser(Base):
     __tablename__ = "admins"
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
-    password = Column(String) # در پروژه واقعی باید هش شود
+    password = Column(String) 
 
 class Booking(Base):
     __tablename__ = "bookings"
@@ -55,7 +56,7 @@ class Hour(Base):
 Base.metadata.create_all(bind=engine)
 
 # ===========================
-# 📦 ورودی‌ها
+# 📦 ورودی‌ها (Pydantic)
 # ===========================
 class LoginRequest(BaseModel):
     username: str
@@ -95,12 +96,11 @@ def read_root():
     return RedirectResponse(url="/static/index.html")
 
 # ===========================
-# 🚀 Startup (ایجاد مدیر پیش‌فرض)
+# 🚀 Startup (ایجاد پیش‌فرض‌ها)
 # ===========================
 @app.on_event("startup")
 def startup_event():
     db = SessionLocal()
-    # ایجاد داده‌های پیش‌فرض
     if not db.query(Day).first():
         days = ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه"]
         for i, d in enumerate(days): db.add(Day(name=d, order=i))
@@ -109,24 +109,21 @@ def startup_event():
     if not db.query(Hour).first():
         for h in range(8, 18): db.add(Hour(value=h, label=f"{h}:00 تا {h+1}:00"))
     
-    # *** ایجاد مدیر پیش‌فرض اگر وجود نداشت ***
+    # ایجاد مدیر پیش‌فرض
     if not db.query(AdminUser).filter(AdminUser.username == "admin").first():
         db.add(AdminUser(username="admin", password="123"))
-        print("--- Default Admin Created: admin / 123 ---")
         
     db.commit()
     db.close()
 
 # ===========================
-# 🔑 سیستم لاگین و مدیریت ادمین‌ها
+# 🔑 سیستم لاگین و ادمین
 # ===========================
 @app.post("/api/login")
 def login(creds: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(AdminUser).filter(AdminUser.username == creds.username).first()
-    if not user:
-        raise HTTPException(401, "کاربری با این نام یافت نشد")
-    if user.password != creds.password:
-        raise HTTPException(401, "رمز عبور اشتباه است")
+    if not user or user.password != creds.password:
+        raise HTTPException(401, "نام کاربری یا رمز عبور اشتباه است")
     return {"msg": "OK", "username": user.username}
 
 @app.get("/api/admins")
@@ -136,21 +133,20 @@ def get_admins(db: Session = Depends(get_db)):
 @app.post("/api/admins")
 def add_admin(admin: AdminCreate, db: Session = Depends(get_db)):
     if db.query(AdminUser).filter(AdminUser.username == admin.username).first():
-        raise HTTPException(400, "این نام کاربری قبلا وجود دارد")
+        raise HTTPException(400, "این نام کاربری تکراری است")
     db.add(AdminUser(username=admin.username, password=admin.password))
     db.commit()
-    return {"msg": "Admin created"}
+    return {"msg": "Created"}
 
 @app.delete("/api/admins/{username}")
 def delete_admin(username: str, db: Session = Depends(get_db)):
-    if username == "admin":
-        raise HTTPException(400, "مدیر اصلی قابل حذف نیست!")
+    if username == "admin": raise HTTPException(400, "مدیر اصلی قابل حذف نیست")
     db.query(AdminUser).filter(AdminUser.username == username).delete()
     db.commit()
     return {"msg": "Deleted"}
 
 # ===========================
-# 📅 جدول و اکسل
+# 📅 جدول هوشمند (اصلاح شده برای چندگانگی)
 # ===========================
 @app.get("/api/schedule-grid")
 def get_grid(type_filter: str = Query("student"), db: Session = Depends(get_db)):
@@ -158,17 +154,26 @@ def get_grid(type_filter: str = Query("student"), db: Session = Depends(get_db))
     db_days = db.query(Day).order_by(Day.order).all()
     db_hours = db.query(Hour).order_by(Hour.value).all()
     days_names = [d.name for d in db_days]
+    
     grid_data = []
     for h in db_hours:
         row = {"hour_label": h.label}
         for day in days_names:
-            row[day] = "---"
-            found = next((b for b in bookings if b.day_name == day and b.hour == h.value), None)
-            if found:
-                row[day] = {"id": found.id, "user": found.user_name, "info": found.info_id, "res": found.resource_name}
+            # پیدا کردن همه کلاس‌های این ساعت (نه فقط یکی)
+            found_list = [b for b in bookings if b.day_name == day and b.hour == h.value]
+            
+            # تبدیل لیست آبجکت‌ها به دیکشنری
+            row[day] = [
+                {"id": b.id, "user": b.user_name, "info": b.info_id, "res": b.resource_name}
+                for b in found_list
+            ]
         grid_data.append(row)
+
     return {"columns": ["ساعت"] + days_names, "rows": grid_data}
 
+# ===========================
+# 📊 خروجی اکسل (اصلاح شده)
+# ===========================
 @app.get("/api/export-excel")
 def export_excel(type_filter: str = Query("student"), db: Session = Depends(get_db)):
     bookings = db.query(Booking).filter(Booking.booking_type == type_filter).all()
@@ -176,12 +181,18 @@ def export_excel(type_filter: str = Query("student"), db: Session = Depends(get_
     db_hours = db.query(Hour).order_by(Hour.value).all()
     hour_values = [h.value for h in db_hours]
     hour_labels = [h.label for h in db_hours]
+    
     data = {day: ["---"] * len(db_hours) for day in db_days}
     data["ساعت"] = hour_labels
-    for b in bookings:
-        if b.day_name in db_days and b.hour in hour_values:
-            idx = hour_values.index(b.hour)
-            data[b.day_name][idx] = f"{b.user_name}\n({b.info_id})\n{b.resource_name}"
+    
+    for i, h_val in enumerate(hour_values):
+        for day in db_days:
+            found_list = [b for b in bookings if b.day_name == day and b.hour == h_val]
+            if found_list:
+                # چسباندن متن‌ها با Enter
+                texts = [f"📌 {b.user_name} ({b.resource_name})" for b in found_list]
+                data[day][i] = "\n".join(texts)
+
     df = pd.DataFrame(data)
     cols = ["ساعت"] + db_days
     df = df[cols]
@@ -196,13 +207,17 @@ def export_excel(type_filter: str = Query("student"), db: Session = Depends(get_
 def create_booking(booking: BookingCreate, db: Session = Depends(get_db)):
     if not booking.user_name.strip() or not booking.info_id.strip():
         raise HTTPException(400, detail="ورودی نامعتبر")
+    
+    # تداخل: آیا دقیقا همین منبع در همین ساعت پر است؟
     existing = db.query(Booking).filter(
         Booking.resource_name == booking.resource_name,
         Booking.day_name == booking.day_name,
         Booking.hour == booking.hour
     ).first()
+    
     if existing:
-        raise HTTPException(409, detail=f"تداخل با: {existing.user_name}")
+        raise HTTPException(409, detail=f"تداخل! {existing.resource_name} قبلاً رزرو شده.")
+        
     db.add(Booking(**booking.dict()))
     db.commit()
     return {"msg": "OK"}
@@ -214,7 +229,7 @@ def delete_booking(book_id: int, db: Session = Depends(get_db)):
     return {"msg": "Deleted"}
 
 # ===========================
-# ⚙️ CRUD منابع و روزها و ساعت‌ها
+# ⚙️ CRUD تنظیمات
 # ===========================
 @app.get("/api/resources")
 def get_res(db: Session = Depends(get_db)): return db.query(Resource).all()
